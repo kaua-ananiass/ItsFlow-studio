@@ -92,7 +92,7 @@ pub(crate) fn serve_map_bridge(root: &PathBuf, folder: &PathBuf, finished: Arc<A
                 }
                 let outcome = (|| -> Result<Value, String> {
                     let start = chrome_test_bridge::wait_for_job(
-                        json!({"type":"chain_start","chainId":chain_id,"pageId":page["id"],"automation":request["automation"],"entryOrder":request["entryOrder"],"returningFromDesktop":request["returningFromDesktop"]==true}),
+                        json!({"type":"chain_start","chainId":chain_id,"pageId":page["id"],"automation":request["automation"],"entryOrder":request["entryOrder"],"executionMonitor":request["executionMonitor"],"returningFromDesktop":request["returningFromDesktop"]==true}),
                     )?;
                     if start["ok"] != true {
                         return Err(start["error"]
@@ -105,6 +105,7 @@ pub(crate) fn serve_map_bridge(root: &PathBuf, folder: &PathBuf, finished: Arc<A
                         .ok_or("Chrome sem identificador de execucao.")?;
                     let deadline = Instant::now() + Duration::from_secs(1800);
                     let mut stopping = None;
+                    let mut feedback_serial=0_u64;
                     loop {
                         if finished.load(Ordering::SeqCst)
                             || root.join(".parar_automacao.flag").exists()
@@ -132,6 +133,12 @@ pub(crate) fn serve_map_bridge(root: &PathBuf, folder: &PathBuf, finished: Arc<A
                                 .as_str()
                                 .unwrap_or("Chrome sem confirmacao.")
                                 .into());
+                        }
+                        if let Some(events)=status["run"]["feedbackEvents"].as_array(){
+                            for event in events{
+                                let serial=event["serial"].as_u64().unwrap_or(0);
+                                if serial>feedback_serial{desktop_assistant::execution_status(event.clone());feedback_serial=serial;}
+                            }
                         }
                         match status["run"]["status"].as_str().unwrap_or("") {
                             "completed" if stopping.is_none() => {
