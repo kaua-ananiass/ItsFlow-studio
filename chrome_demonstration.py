@@ -5,6 +5,25 @@ from PIL import Image
 from pathlib import Path
 from urllib.parse import urlsplit,urlunsplit
 
+def recognition_routes(event, blocks=None):
+    """Saved map destinations are validated before importing any resources."""
+    result={}
+    for outcome in ('success','failure'):
+        default='parar' if (outcome=='success')==(event.get('kind')=='desktop_validation') else 'continuar'
+        action=event.get('on_'+outcome,default)
+        if action not in ('continuar','parar','ir_para_bloco'):raise ValueError('Comportamento de reconhecimento inválido.')
+        route={'action':action}
+        if action=='ir_para_bloco':
+            target=event.get(outcome+'_target')
+            if not isinstance(target,dict) or type(target.get('order')) is not int or target['order']<1 or not isinstance(target.get('id'),str):
+                raise ValueError('Conecte cada saída ao bloco de destino no mini mapa.')
+            if blocks is not None and not any(b.get('ordem')==target['order'] and str(b.get('id') or '')==target['id'] for b in blocks):
+                raise ValueError('O bloco de destino mudou ou foi removido. Atualize o mini mapa e conecte novamente.')
+            route['target']=dict(order=target['order'],id=target['id'])
+        result[outcome]=route
+    return result
+
+
 def project(events):
     if not isinstance(events,list) or not 1<=len(events)<=50:raise ValueError('Demonstre de 1 a 50 ações por trecho.')
     steps=[]
@@ -32,10 +51,10 @@ def project(events):
             if event.get('recognition')=='ocr' and not text:raise ValueError('Informe o texto esperado no reconhecimento OCR.')
             success=event.get('on_success','parar' if kind=='desktop_validation' else 'continuar')
             failure=event.get('on_failure','continuar' if kind=='desktop_validation' else 'parar')
-            if success not in ('continuar','parar') or failure not in ('continuar','parar'):raise ValueError('Comportamento de reconhecimento inválido.')
+            routes=recognition_routes(event)
             clicks=event.get('clicks',1)
             if type(clicks)!=int or clicks not in (1,2):raise ValueError('Escolha 1 ou 2 cliques.')
-            step=dict(type='ocr_text' if text else 'visual_match',title=('Validação · ' if kind=='desktop_validation' else '')+label,click=kind in ('desktop_click','desktop_text'),clicks=clicks,timeout_ms=8000,on_success={'action':success},on_failure={'action':failure})
+            step=dict(type='ocr_text' if text else 'visual_match',title=('Validação · ' if kind=='desktop_validation' else '')+label,click=kind in ('desktop_click','desktop_text'),clicks=clicks,timeout_ms=8000,on_success={'action':'continuar' if success=='ir_para_bloco' else success},on_failure={'action':'parar' if failure=='ir_para_bloco' else failure})
             if text:
                 step.update(text=text,action='clicar' if step['click'] else 'continuar',preview_image={'data_url':data})
                 if event.get('source')=='selection':
@@ -54,7 +73,11 @@ def project(events):
             if kind=='desktop_text':
                 value=event.get('value')
                 if not isinstance(value,str) or not value.strip() or len(value)>400:raise ValueError('Informe o texto ou variável para preencher o campo.')
+                step['on_success']={'action':'continuar'}
                 steps.append(dict(type='focused_text',text=value,clear_before=True,title='Preencher '+label))
+            # Type into the field before taking the success branch.
+            steps[first_step]['demonstration_routes']={'failure':routes['failure']}
+            steps[-1].setdefault('demonstration_routes',{})['success']=routes['success']
         elif kind in ('click','input'):
             selector=event.get('selector')
             if not isinstance(selector,str) or not selector or len(selector)>500 or '<' in selector or re.search(r'[\x00-\x1f]',selector):raise ValueError('Seletor capturado inválido.')
@@ -136,7 +159,10 @@ def section_context(helper,payload):
     insertion=insertion_routes(helper,payload)
     for sequence in sequences:
         path=next((p for p in paths if sequence in p.get('sequences',[])),{})
-        blocks=[dict(order=e.get('ordem'),type=e.get('tipo'),title=str((e.get('detalhes') or {}).get('nome') or (e.get('detalhes') or {}).get('chatgpt_title') or e.get('texto') or e.get('tipo'))[:80]) for e in payload.get('eventos',[]) if helper.normalizar_nome_sequencia(e.get('sequencia'))==sequence]
+        blocks=[dict(order=e.get('ordem'),id=str(e.get('id') or ''),type=e.get('tipo'),
+                     image=str((e.get('detalhes') or {}).get('imagem') or (e.get('detalhes') or {}).get('imagem_ocr') or ''),
+                     text=str(e.get('texto') or ''),keys=e.get('teclas') or [],
+                     title=str((e.get('detalhes') or {}).get('nome') or (e.get('detalhes') or {}).get('chatgpt_title') or e.get('texto') or e.get('tipo'))[:80]) for e in payload.get('eventos',[]) if helper.normalizar_nome_sequencia(e.get('sequencia'))==sequence]
         sections.append(dict(id=sequence,name=path.get('name') or sequence,page=str(path.get('page_id') or '1'),engine=path.get('engine') or 'desktop',blocks=blocks,
                              insertion=insertion.get(sequence,dict(allowed=True,reason='Será o primeiro bloco da seção.',orphan_orders=[],edges=[]))))
     return dict(revision=context['revision'],sections=sections)
@@ -207,6 +233,9 @@ def import_demo(helper,payload,request):
     MANUAL_KINDS,compile_manual=builder.MANUAL_KINDS,builder.compile_manual
     events=request.get('events')
     if not isinstance(events,list) or not 1<=len(events)<=50:raise ValueError('Configure de 1 a 50 etapas.')
+    for event in events:
+        if isinstance(event,dict) and event.get('kind') in ('observe','desktop_click','desktop_text','desktop_validation'):
+            recognition_routes(event,payload.get('eventos',[]))
     manual=any(event.get('kind') in MANUAL_KINDS for event in events if isinstance(event,dict))
     if manual and (engine!='desktop' or any(not isinstance(e,dict) or e.get('kind') not in MANUAL_KINDS for e in events)):raise ValueError('Envie este bloco separadamente das capturas.')
     chrome={'steps':[]} if manual else project(events);draft=copy.deepcopy(payload)
@@ -215,6 +244,7 @@ def import_demo(helper,payload,request):
         for event,step in zip(origin.get('eventos',[]),chrome['steps']):
             if step.get('title'):event.setdefault('detalhes',{})['nome']=step['title']
             if step.get('demonstration_description'):event.setdefault('detalhes',{})['demonstration_description']=step['demonstration_description']
+            if str(step.get('title') or '').startswith('Validação · '):event.setdefault('detalhes',{})['sync_validation']=True
             if engine=='desktop' and step.get('desktop_ocr_layout'):
                 layout=step['desktop_ocr_layout'];details=event.setdefault('detalhes',{})
                 # Per-target rules take precedence over the block's click setting.
@@ -225,6 +255,19 @@ def import_demo(helper,payload,request):
                 details['leitura_relativa']={'ativo':True,'lado':'livre','largura':layout['width'],'altura':layout['height'],'offset_x':layout['offsetX'],'offset_y':layout['offsetY']}
         section=helper.mesclar_caminho_mapa(draft,origin,'Demonstração Desktop' if engine=='desktop' else 'Demonstração Chrome','principal',None if manual else Path(folder));section.update(engine=engine,page_id='1',demonstration_id=identifier)
         imported=draft['eventos'][len(payload.get('eventos',[])):]
+        if not manual:
+            if len(imported)!=len(chrome['steps']):raise ValueError('A estrutura dos blocos mudou. Atualize o mapa antes de enviar.')
+            for event,step in zip(imported,chrome['steps']):
+                details=event.setdefault('detalhes',{})
+                for outcome,route in step.get('demonstration_routes',{}).items():
+                    found=outcome=='success';action=route['action'];number=route.get('target',{}).get('order')
+                    details['ao_sucesso' if found else 'ao_nao_encontrar']=action
+                    if number is not None:details['bloco_sucesso' if found else 'bloco_nao_encontrar']=number
+                    for layout in details.get('ocr_target_layouts',[]):
+                        if found and action=='ir_para_bloco':layout.update(action='clicar_ir_para_bloco' if step.get('click') else 'confirmar_ir_para_bloco',block=number)
+                        elif not found:
+                            layout['failureAction']=action
+                            if number is not None:layout['failureBlock']=number
         for event in imported:event['demonstration_id']=identifier
         if target and target!='__new__':
             entry=section['entry_sequence']
