@@ -689,6 +689,14 @@ class ExecutorAutomacao:
             "target_rect": dict(rect_normalizado),
             "target_rect_atual": dict(rect_normalizado),
         }
+        monitor = bruto.get("execution_monitor")
+        if monitor is not None:
+            if not isinstance(monitor, dict):
+                raise ValueError("Tela de execução inválida.")
+            values = {key: int(monitor.get(key, 0)) for key in ("left", "top", "width", "height")}
+            if not 1 <= values["width"] <= 32768 or not 1 <= values["height"] <= 32768:
+                raise ValueError("Dimensões da tela de execução inválidas.")
+            contexto["execution_monitor"] = {**values, **{key: monitor[key] for key in ('primary','logical_width','logical_height','layout_rank','display_count') if key in monitor}}
         if contexto["target_enabled"] and titulo:
             self.janela_alvo = titulo
             self._janela_contexto = titulo
@@ -1074,6 +1082,7 @@ class ExecutorAutomacao:
         return janela
 
     def preparar_janela_para_acao(self, titulo_janela=None, priorizar_evento=False):
+        self.posicionar_janela_monitor_execucao()
         if (getattr(self, '_desktop_tela_livre', False)
                 and getattr(self, '_desktop_bloco_sem_alvo', False)
                 and not titulo_janela and not self.janela_alvo and not self.alvo_execucao_ativo()):
@@ -1090,7 +1099,51 @@ class ExecutorAutomacao:
         janela = self.ativar_janela_alvo(titulo)
         if janela and str(janela.get("title") or "").strip():
             self._janela_contexto = str(janela.get("title") or "").strip()
+        self.posicionar_janela_monitor_execucao(janela)
         return janela
+
+    def regiao_monitor_execucao(self):
+        monitor = (getattr(self, 'contexto_execucao_alvo', None) or {}).get('execution_monitor')
+        if not monitor:
+            return None
+        return tuple(monitor[key] for key in ('left', 'top', 'width', 'height'))
+
+    def limitar_monitor_execucao(self, region=None):
+        monitor = self.regiao_monitor_execucao()
+        if not monitor:
+            return region
+        if region is None:
+            return monitor
+        result = self.limitar_regiao(region, limite=monitor)
+        if result is None:
+            raise RuntimeError('A referência está fora da tela de execução escolhida. Posicione o aplicativo nessa tela ou ajuste a região do bloco.')
+        return result
+
+    def posicionar_janela_monitor_execucao(self, janela=None):
+        monitor = self.regiao_monitor_execucao()
+        if not monitor or not hasattr(ctypes, 'windll'):
+            return
+        janela = janela or self.obter_janela_ativa()
+        if not janela or not janela.get('hwnd'):
+            return
+        title = str(janela.get('title') or '').casefold()
+        if 'itsflow' in title or 'flowdetect studio' in title:
+            raise RuntimeError('Foque o aplicativo que será automatizado antes do fim do atraso inicial. A tela do ItsFlow é apenas de acompanhamento.')
+        x,y,w,h=monitor
+        cx=int(janela.get('left',0))+int(janela.get('width',0))//2
+        cy=int(janela.get('top',0))+int(janela.get('height',0))//2
+        if x<=cx<x+w and y<=cy<y+h:
+            return
+        user32=ctypes.windll.user32
+        hwnd=wintypes.HWND(int(janela['hwnd']))
+        maximized=bool(user32.IsZoomed(hwnd))
+        if maximized:user32.ShowWindow(hwnd,9)
+        width=min(w,max(320,int(janela.get('width') or w)))
+        height=min(h,max(240,int(janela.get('height') or h)))
+        if not user32.MoveWindow(hwnd,x+(w-width)//2,y+(h-height)//2,width,height,True):
+            raise RuntimeError('Não foi possível mover a janela para a tela de execução escolhida.')
+        if maximized:user32.ShowWindow(hwnd,3)
+        time.sleep(.12)
 
     def maximizar_janela_por_hwnd(self, hwnd):
         if not hwnd or not hasattr(ctypes, "windll"):
@@ -4204,6 +4257,11 @@ class ExecutorAutomacao:
         return {"x": destino_x, "y": destino_y}
 
     def _enviar_cliques_tela(self, destino_x, destino_y, total_clicks, button):
+        monitor=self.regiao_monitor_execucao()
+        if monitor:
+            x,y,w,h=monitor
+            if not (x<=destino_x<x+w and y<=destino_y<y+h):
+                raise RuntimeError('Clique bloqueado fora da tela de execução escolhida.')
         if hasattr(ctypes, "windll"):
             user32 = ctypes.windll.user32
             eventos = {
@@ -4723,6 +4781,7 @@ class ExecutorAutomacao:
         return monitores
 
     def capturar_tela_pil(self, region=None):
+        region=self.limitar_monitor_execucao(region)
         modulo_cursor = sys.modules.get('_flowdetect_marcador_visual')
         if modulo_cursor:
             modulo_cursor.suspender_cursor_windows(True)
@@ -7684,9 +7743,22 @@ class ExecutorAutomacao:
             )
         return self.resultado_fluxo(padrao)
 
+    def emitir_estado_bloco(self,evento,phase,engine='desktop'):
+        if os.environ.get('FLOWDETECT_EXECUTION_SURFACE')!='1' or bool(getattr(self,'modo_teste_reconhecimento',False)):return
+        details=evento.get('detalhes') or {}
+        title=str(details.get('nome') or details.get('chatgpt_title') or evento.get('tipo') or 'Bloco')[:100]
+        recognition=evento.get('tipo') in ('clicar_imagem','procurar_texto_ocr')
+        validation=bool(details.get('sync_validation')) or title.casefold().startswith(('validação','validacao'))
+        if phase in ('found','not_found','failed'):self._feedback_result_emitted=True
+        payload=dict(order=int(evento.get('ordem') or 0),title=title,engine=engine,phase=phase,recognition=recognition,validation=validation,
+                     image_ref=str(details.get('imagem') or details.get('imagem_ocr') or '')[:500],
+                     monitor=(getattr(self,'contexto_execucao_alvo',None) or {}).get('execution_monitor'))
+        safe_print('EXECUTION_STATE|'+json.dumps(payload,ensure_ascii=True),flush=True)
+
     def resultado_sucesso_evento(self, evento, prefixo_log=""):
         if self.cancelamento_solicitado():
             return self.resultado_fluxo("parar")
+        self.emitir_estado_bloco(evento,'found')
         detalhes = evento.get("detalhes") or {}
         acao = str(detalhes.get("ao_sucesso", "continuar") or "continuar").strip().lower()
         if acao == "parar":
@@ -9341,7 +9413,7 @@ class ExecutorAutomacao:
                         texto,
                         confianca=confianca,
                         janela_alvo=None,
-                        region=None,
+                        region=getattr(self,'_regiao_teste_monitor',None),
                         retornar_candidatos=True,
                         marcar_candidatos=False,
                         limite_candidatos=1,
@@ -9459,6 +9531,7 @@ class ExecutorAutomacao:
         return self.resultado_sucesso_evento(evento)
 
     def resultado_falha_bloco_ocr(self, evento, texto, ultimo_resultado=None):
+        self.emitir_estado_bloco(evento,'not_found')
         detalhes = evento.get("detalhes") or {}
         ordem = int(evento.get("ordem", 0) or 0)
         acao_falha = str(detalhes.get("ao_nao_encontrar", "parar") or "parar")
@@ -9801,6 +9874,10 @@ class ExecutorAutomacao:
 
         def adicionar_regiao_busca(destino, regiao, etapa, fallback=False):
             regiao_normalizada = self.limitar_regiao(regiao) if regiao is not None else None
+            monitor_teste=getattr(self,'_regiao_teste_monitor',None) if bool(getattr(self,'modo_teste_reconhecimento',False)) else None
+            if monitor_teste:
+                regiao_normalizada=self.limitar_regiao(regiao_normalizada,limite=monitor_teste) if regiao is not None else monitor_teste
+                if regiao_normalizada is None:return
             if regiao is not None and regiao_normalizada is None:
                 return
             for existente in destino:
@@ -11113,6 +11190,7 @@ class ExecutorAutomacao:
         safe_print('Retorno Chrome -> Desktop: busca na tela inteira, incluindo a barra de tarefas.',flush=True)
 
     def executar_evento(self, evento, contexto_loop=None):
+        self.posicionar_janela_monitor_execucao()
         self._desktop_bloco_sem_alvo=not bool((evento.get('detalhes') or {}).get('janela_alvo'))
         if getattr(self,'_pulso_retorno_chrome_pendente',False):
             self._pulso_retorno_chrome_pendente=False
@@ -11129,8 +11207,17 @@ class ExecutorAutomacao:
                         modulo.pulsar_retorno_desktop_windows()
                 except Exception:pass
         self.preparar_retorno_chrome_desktop(evento)
+        details=evento.get('detalhes') or {}
+        validation=bool(details.get('sync_validation')) or str(details.get('nome') or '').casefold().startswith(('validação','validacao'))
+        recognition=evento.get('tipo') in ('clicar_imagem','procurar_texto_ocr')
+        self._feedback_result_emitted=False
+        self.emitir_estado_bloco(evento,'validation' if validation else 'searching' if recognition else 'running')
         try:
-            return self._executar_evento_com_cursor(evento, contexto_loop)
+            result=self._executar_evento_com_cursor(evento, contexto_loop)
+            if not getattr(self,'_feedback_result_emitted',False):self.emitir_estado_bloco(evento,'not_found' if recognition else 'failed' if result is False else 'found')
+            return result
+        except Exception:
+            self.emitir_estado_bloco(evento,'failed');raise
         finally:
             self.analisar_com_cursor_flow(False)
             self._janela_retorno_chrome=None
@@ -11317,6 +11404,8 @@ class ExecutorAutomacao:
                 if resultado:
                     fluxo_ocr = resultado.get("ocr_target_flow") if isinstance(resultado, dict) else None
                     acao_fluxo_ocr = str(fluxo_ocr.get("acao") or "") if isinstance(fluxo_ocr, dict) else ""
+                    missing=acao_fluxo_ocr in ('parar','continuar') or (isinstance(fluxo_ocr,dict) and fluxo_ocr.get('origem')=='falha_ocr')
+                    self.emitir_estado_bloco(evento,'not_found' if missing else 'found')
                     if acao_fluxo_ocr == "parar":
                         safe_print(
                             f"Bloco {ordem_evento}: OCR individual acionou parar automacao.",
@@ -11358,6 +11447,7 @@ class ExecutorAutomacao:
                         return self.resultado_fluxo("parar")
                     continue
 
+            self.emitir_estado_bloco(evento,'not_found')
             if ao_nao_encontrar in {"pular", "continuar"}:
                 safe_print(
                     f"Bloco {ordem_evento}: reconhecimento nao encontrou {nome_imagem} apos {tentativas} tentativa(s). Acao: continuar.",
@@ -11463,6 +11553,7 @@ class ExecutorAutomacao:
         return self.resultado_sucesso_evento(evento)
 
     def executar_caminho_chrome_mapa(self, caminho, evento, contexto_loop=None):
+        self.emitir_estado_bloco(evento,'running',engine='chrome')
         """Delegate a whole lane to the extension through the agent-owned child mailbox."""
         self.preparar_escopo_variaveis(contexto_loop)
         spec = importlib.util.spec_from_file_location("flowdetect_map_converter", Path(__file__).resolve().parent / "gerenciar_roteiro.py")
@@ -11483,6 +11574,8 @@ class ExecutorAutomacao:
             passo, aviso = roteiro.converter_evento_para_chrome(item, [], self.arquivo_mapeamento.resolve().parent)
             if aviso or passo is None:
                 raise ValueError(f"Caminho Chrome incompativel: {aviso or item.get('tipo')}.")
+            passo['sync_validation']=bool((item.get('detalhes') or {}).get('sync_validation')) or str((item.get('detalhes') or {}).get('nome') or '').casefold().startswith(('validação','validacao'))
+            passo['sync_image_ref']=str((item.get('detalhes') or {}).get('imagem') or (item.get('detalhes') or {}).get('imagem_ocr') or '')[:500]
             passos.append(passo)
         externos = [item for item in self.eventos if item.get("sequencia", "principal") not in sequencias]
         contexto = {**self.obter_contexto_linha_loop(contexto_loop), **getattr(self, "contexto_variaveis", {})}
@@ -11496,7 +11589,7 @@ class ExecutorAutomacao:
         if reply.exists():
             reply.unlink()
         temporary = base / "request.tmp"
-        temporary.write_text(json.dumps({"automation": automacao, "entryOrder": int(evento["ordem"]), "pageId": caminho.get("page_id") or "1", "returningFromDesktop": bool(getattr(self, "_superficie_desktop_ativa", False) or getattr(self, "_desktop_tela_livre", False))}, ensure_ascii=False), encoding="utf-8")
+        temporary.write_text(json.dumps({"automation": automacao, "entryOrder": int(evento["ordem"]), "pageId": caminho.get("page_id") or "1", "executionMonitor": (self.contexto_execucao_alvo or {}).get('execution_monitor'), "returningFromDesktop": bool(getattr(self, "_superficie_desktop_ativa", False) or getattr(self, "_desktop_tela_livre", False))}, ensure_ascii=False), encoding="utf-8")
         self._superficie_desktop_ativa=False
         safe_print('EXECUTION_SURFACE|chrome',flush=True)
         os.replace(temporary, base / "request.json")
