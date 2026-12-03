@@ -1,5 +1,12 @@
 # Histórico de versões
 
+## Atualiza??o de desenvolvimento ? 03/12/2026
+
+- Feedback de execu??o por bloco para o notch do Studio, pelo canal `chain_status`.
+- Fila limitada preserva resultados r?pidos entre consultas.
+- Identifica??o do monitor da captura para testes com m?ltiplas telas.
+- Vers?o publicada preservada; nenhuma release ? gerada nesta branch.
+
 ## Atualizações de desenvolvimento — 25/11/2026
 
 - Aura de clique no ponto real, com clique duplo e movimento reduzido.

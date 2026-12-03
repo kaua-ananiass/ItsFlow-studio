@@ -3,6 +3,8 @@
 
 # itsflow Studio
 
+**Atualiza??o de desenvolvimento ? 03/12/2026:** [biblioteca no assistente, valida??es visuais e execu??o no mesmo notch](docs/ATUALIZACAO_ITSFLOW_2026-12-03.md).
+
 **Atualização de desenvolvimento — 25/11/2026:** [execução assistida minimalista, OCR após mudança de pasta, aura de clique e recuperação da conexão ChatGPT](docs/ATUALIZACAO_ITSFLOW_2026-11-25.md).
 
 **Nova identidade e assistente Sync:** [conheça as novidades do itsflow Studio](docs/ATUALIZACAO_ITSFLOW_2026-11-23.md).
