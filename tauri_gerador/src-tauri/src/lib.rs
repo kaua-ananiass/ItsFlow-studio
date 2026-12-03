@@ -11,6 +11,7 @@ mod remote_input;
 mod chatgpt;
 mod chat_history;
 mod desktop_assistant;
+mod live_execution;
 #[cfg(windows)]
 use image::{codecs::jpeg::JpegEncoder, imageops::FilterType, ImageBuffer, Rgba};
 use serde_json::Value;
@@ -88,13 +89,19 @@ struct TestExecutionPayload {
     running: bool,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, serde::Deserialize, Clone, Default)]
+#[serde(default)]
 struct TestProgressPayload {
     current: i32,
     total: i32,
     percent: f64,
     description: String,
     company: String,
+    order: i32,
+    sequence: String,
+    line: i32,
+    iteration_current: i32,
+    iteration_total: i32,
 }
 
 #[derive(Serialize, Clone)]
@@ -2157,6 +2164,7 @@ fn launch_executor_for_current_root(
     delay: f64,
     loop_start: i32,
     window_title: Option<String>,
+    target_context: Option<String>,
 ) -> Result<String, String> {
     let root = workspace_root(app);
     let script_path = root.join("executar_automacao.py");
@@ -2205,6 +2213,9 @@ fn launch_executor_for_current_root(
         command.arg("--janela-alvo").arg(title);
     }
 
+    if let Some(context)=target_context.filter(|value|!value.trim().is_empty()) {
+        command.arg("--target-context").arg(context);
+    }
     if mode == "loop" {
         command
             .arg("--loop-start")
@@ -3866,6 +3877,7 @@ fn execute_remote_automation(
         })),
     );
     set_remote_agent_snapshot(started_snapshot.clone());
+    desktop_assistant::execution_started();
 
     let root_clone = root.clone();
     let automation_id_clone = automation_id.to_string();
@@ -3904,7 +3916,7 @@ fn execute_remote_automation(
         if let Some(handle) = stderr_thread {
             let _ = handle.join();
         }
-        desktop_assistant::execution_surface(false);
+        desktop_assistant::execution_finished(success,if success{0}else{1});
         append_launcher_log(
             &root_clone,
             format!("Processo remoto finalizado | sucesso={success}"),
@@ -5686,6 +5698,9 @@ fn emit_log(app: &AppHandle, message: impl Into<String>) {
 }
 
 fn parse_progress_line(line: &str) -> Option<TestProgressPayload> {
+    if let Some(json)=line.trim().strip_prefix("PROGRESS_JSON|"){
+        return serde_json::from_str::<TestProgressPayload>(json).ok();
+    }
     let mut parts = line.splitn(6, '|');
     let marker = parts.next()?;
     if marker != "PROGRESS" {
@@ -5707,7 +5722,20 @@ fn parse_progress_line(line: &str) -> Option<TestProgressPayload> {
             .unwrap_or(0.0),
         description: parts.next().unwrap_or_default().to_string(),
         company: parts.next().unwrap_or_default().to_string(),
+        ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod assisted_progress_tests{
+    #[test]
+    fn structured_executor_progress_keeps_block_and_loop_identity(){
+        let p=super::parse_progress_line(r#"PROGRESS_JSON|{"current":3,"total":8,"percent":37.5,"description":"Reconhecendo","order":7,"sequence":"desktop","line":5,"iteration_current":2,"iteration_total":4}"#).unwrap();
+        assert_eq!(p.order,7);assert_eq!(p.sequence,"desktop");assert_eq!(p.iteration_current,2);assert_eq!(p.line,5);
+        assert_eq!(p.percent,37.5);
+        assert!(super::parse_progress_line("PROGRESS_JSON|not json").is_none());
+        assert!(super::parse_progress_line("PROGRESS|1|3|33.3|Passo|Empresa").is_some());
+    }
 }
 
 fn spawn_test_process(
@@ -5757,6 +5785,8 @@ fn spawn_test_process(
     set_running_state(state, true);
     set_pid_state(state, Some(child_pid));
     emit_running_state(app, true);
+
+    desktop_assistant::execution_started();
 
     append_launcher_log(
         &root,
@@ -5869,8 +5899,8 @@ fn spawn_test_process(
             *pid_guard = None;
         }
         emit_running_state(&app_handle, false);
-        desktop_assistant::execution_surface(false);
         let success = exit_code == 0;
+        desktop_assistant::execution_finished(success,exit_code);
         append_launcher_log(
             &root_for_thread,
             format!(
@@ -6169,6 +6199,7 @@ fn execute_saved_automation(
     id: String,
     delay: f64,
     loop_start: i32,
+    target_context: Option<String>,
 ) -> Result<String, String> {
     let root = workspace_root(&app);
     let opened = run_helper_json(
@@ -6191,6 +6222,7 @@ fn execute_saved_automation(
         delay,
         loop_start,
         None,
+        target_context,
     )
 }
 
@@ -10334,6 +10366,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            live_execution::execution_monitors,
+            live_execution::open_execution_display,
             chatgpt_action,
             set_agent_compact_mode,
             get_roadmap,

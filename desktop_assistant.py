@@ -170,8 +170,16 @@ class Recorder:
             update['on_failure']='continuar' if kind=='desktop_validation' else 'parar'
         for name in ('on_success','on_failure'):
             action=packet.get(name,update.get(name,'continuar' if name=='on_success' else 'parar'))
-            if action not in ('continuar','parar'):raise ValueError('Escolha continuar ou parar para cada resultado.')
+            if action not in ('continuar','parar','ir_para_bloco'):raise ValueError('Escolha continuar, parar ou conecte um bloco para cada resultado.')
             update[name]=action
+            target_key=('success' if name=='on_success' else 'failure')+'_target'
+            target=packet.get(target_key,update.get(target_key))
+            if action=='ir_para_bloco':
+                blocks=[b for section in self.draft.state.get('sections',[]) for b in section.get('blocks',[])]
+                if not isinstance(target,dict) or type(target.get('order')) is not int or not isinstance(target.get('id'),str) or not any(b.get('order')==target['order'] and str(b.get('id') or '')==target['id'] for b in blocks):
+                    raise ValueError('O bloco de destino não está disponível. Atualize o mini mapa e conecte novamente.')
+                update[target_key]={'order':target['order'],'id':target['id']}
+            else:update.pop(target_key,None)
         clicks=packet.get('clicks',update.get('clicks',1))
         if type(clicks)!=int or clicks not in (1,2):raise ValueError('Escolha 1 ou 2 cliques.')
         update['clicks']=clicks

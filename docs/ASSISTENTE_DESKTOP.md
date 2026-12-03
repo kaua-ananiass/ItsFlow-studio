@@ -51,6 +51,36 @@ Somente o recorte selecionado e as explicações são enviados à IA; a tela com
 
 ## Verificações de desenvolvimento
 
+### Executar pela biblioteca do notch
+
+O botão de play no notch abre a aba **Automações**, ao lado de **Construir** e **Testar blocos**. Ela usa os mesmos nomes, categorias, contadores e datas da biblioteca do Studio. Use a busca para localizar um processo e **Virar** para ver um mapa simplificado das seções Desktop/Chrome e seus blocos. Arraste o fundo ou use o zoom para navegar. Virar um card não abre a automação no editor nem troca seus recursos.
+
+**Executar** usa a execução assistida existente do Studio, com monitor, atraso inicial, linha do loop e modo da janela configurados ali. Antes de abrir o processo escolhido, o Studio salva as edições pendentes do mapa atual. Fluxos com planilha usam o modo de loop; os demais executam uma vez. Uma prévia alterada desde o flip exige atualização antes de executar pelo verso do card. Durante o disparo, os botões ficam bloqueados para evitar duplicidade; automações vazias e execução simultânea são recusadas.
+
+O painel recolhe ao iniciar e o notch de execução mostra os estados e a miniatura do alvo. A consulta à biblioteca e a execução não apagam o rascunho de construção. Esse rascunho permanece vinculado à automação em que foi iniciado; para voltar a enviá-lo depois de executar outro processo, reabra sua automação de destino no Studio.
+
+Testes: `python -m unittest tests.test_companion_automation_library`, `node --test tests/test_companion_automation_launch.cjs` e `node scripts/check_companion_automations.cjs` (execução simulada, sem cliques em programas reais).
+
+### Notch durante a execução
+
+O notch inclui uma miniatura de 44 × 40 px da referência do bloco atual, inclusive durante as etapas Chrome. A imagem é carregada do recurso local do projeto e trocada junto com a identificação do bloco; etapas sem imagem não mantêm a miniatura anterior. Esse acompanhamento não utiliza IA. A aba **Ao vivo** foi removida; a seleção do monitor e o botão **Atualizar telas** permanecem nas configurações da execução assistida.
+
+A execução iniciada pelo Studio mantém o notch do Sync visível sobre o desktop e o Chrome, sem capturar cliques ou aparecer nas capturas do reconhecimento. Ele mostra o número e o nome do bloco, o ambiente atual e o estado: procurando em ciano, encontrado/concluído em verde, não encontrado/falha em vermelho e validação em amarelo. A aura do desktop acompanha a entrada nesse ambiente; no Chrome, o notch permanece visível enquanto a extensão executa na guia vinculada.
+
+O executor envia `EXECUTION_STATE` e o Studio recebe `PROGRESS_JSON` com a identidade do bloco/loop. A extensão entrega os estados pelo canal existente `chain_status`, em uma fila limitada para preservar os passos rápidos entre consultas. Os resultados verde/vermelho têm uma breve permanência visual, sem atrasar a automação. Conclusão, falha e parada são mostradas antes do recolhimento; um temporizador de uma execução anterior não pode ocultar o notch de uma nova execução.
+
+Depois de atualizar estes arquivos, reinicie o dev do Studio e recarregue a extensão em `chrome://extensions` para ativar o acompanhamento por bloco no Chrome.
+
+Na aba **Testar blocos**, selecione **Na tela** e escolha **Procurar em** antes de testar. A lista mostra resolução e tela principal; a última escolha fica lembrada neste computador. O teste usa coordenadas físicas do monitor, inclusive telas à esquerda/acima da principal, e não amplia a busca para outro monitor. **Atualizar telas** detecta desconexões ou mudança de resolução: selecione outra tela antes de testar. O teste **No Chrome** continua vinculado à guia da extensão. A escolha afeta apenas os testes do assistente e não altera o bloco salvo nem o monitor da execução da automação.
+
+### Ligações visuais entre blocos
+
+Na etapa **Qual é a finalidade?**, o mini mapa mostra os blocos e seções já salvos. Arraste a saída verde **Quando aparecer** ou a vermelha **Se não aparecer** até o bloco de destino. Também é possível clicar no resultado e depois no bloco, ou usar Tab e Enter. Arraste o fundo para navegar, use os botões de zoom/centralização ou a roda do mouse. Escape cancela a ligação em andamento sem remover as ligações salvas.
+
+Cada resultado também permite **Continuar** ou **Parar** sem selecionar um destino. As duas rotas aparecem na revisão final e são aplicadas aos blocos reais, inclusive às regras individuais de OCR. Para preencher um campo, o salto de sucesso ocorre depois da digitação. A importação confere revisão, número e identidade do bloco de destino antes de copiar recursos ou salvar; um bloco removido/substituído precisa ser reconectado. As conexões dos blocos existentes são preservadas. Não há uso de IA para conectar os resultados.
+
+Teste específico: `python -m unittest tests.test_companion_visual_routes`. O teste visual `node scripts/check_desktop_companion.cjs` cobre arrastar a corda, conectar a segunda saída, mover o fundo e centralizar o mini mapa.
+
 - `npm run chat:build` e `npm run chat:check`, em `tauri_gerador`.
 - `cargo check --locked`, em `tauri_gerador/src-tauri`.
 - `python -m unittest tests.test_desktop_assistant tests.test_chrome_demonstration tests.test_map_paths -q`.

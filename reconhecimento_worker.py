@@ -76,6 +76,24 @@ def testar_variavel_na_tela(executor, request):
 
 
 
+def configurar_monitor_teste(executor, request):
+    """Each request gets its own scope, even when the worker is reused."""
+    monitor=request.get('monitor')
+    if monitor is not None:
+        if not isinstance(monitor,dict) or any(type(monitor.get(k)) is not int for k in ('left','top','width','height')) or not 1<=monitor['width']<=32768 or not 1<=monitor['height']<=32768:
+            raise ValueError('Tela de teste inválida. Atualize as telas no assistente.')
+        monitor={k:monitor[k] for k in ('left','top','width','height')}
+    region=tuple(monitor[k] for k in ('left','top','width','height')) if monitor else None
+    if getattr(executor,'_regiao_teste_monitor',None)!=region:
+        for name in ('_cache_ocr_screenshot','_cache_ocr_curto'):
+            cache=getattr(executor,name,None)
+            if isinstance(cache,dict):cache.clear()
+    executor._regiao_teste_monitor=region
+    executor.contexto_execucao_alvo={'execution_monitor':monitor} if monitor else {}
+    if monitor:
+        request.update(tela_inteira=True,janela_alvo='',modo_area_busca='custom_area',area_personalizada={'x':monitor['left'],'y':monitor['top'],'width':monitor['width'],'height':monitor['height']})
+
+
 def testar_textos_sem_imagem(executor, request):
     """Same pure-OCR probe as test_ocr_recognition, without any configured actions."""
     text=str(request.get('texto_ocr_busca') or request.get('texto_ocr_esperado') or '').strip()
@@ -124,6 +142,7 @@ def main():
         logs = io.StringIO()
         try:
             request = json.loads(linha)
+            configurar_monitor_teste(executor,request)
             executor.janela_alvo = str(request.get("janela_alvo") or "").strip()
             full_screen=bool(request.get('tela_inteira'))
             executor._desktop_tela_livre=full_screen

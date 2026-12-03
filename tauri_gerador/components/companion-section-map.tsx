@@ -1,6 +1,6 @@
 import {Check,Plus,RefreshCw} from 'lucide-react';
 
-export type CompanionSection={id:string;name:string;page:string;engine?:string;blocks:{order:number;title:string;type?:string}[];insertion?:{allowed:boolean;reason:string;after_order?:number;orphan_orders:number[];edges:{source:number;target:number;label:string}[]}};
+export type CompanionSection={id:string;name:string;page:string;engine?:string;blocks:{order:number;id?:string;title:string;type?:string;image?:string;text?:string;keys?:string[]}[];insertion?:{allowed:boolean;reason:string;after_order?:number;orphan_orders:number[];edges:{source:number;target:number;label:string}[]}};
 type Props={sections:CompanionSection[];selected?:string;label:string;disabled:boolean;loading:boolean;onSelect:(id:string)=>void;onRefresh:()=>void};
 const point=(index:number)=>({x:12+(Math.floor(index/3)%2?2-index%3:index%3)*102,y:12+Math.floor(index/3)*86});
 

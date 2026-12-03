@@ -3,6 +3,7 @@ import { routeAvailable, activateDownloadRoute, deactivateDownloadRoute, clearDo
 import { PAGE_RUN_PREFIX, PAGES_KEY, getPages, createPage, bindPage, unbindPage, deletePage, editPages } from "./execution-pages.js";
 import { tableWorkbookDataUrl } from "./table-workbook.js";
 import {installDemonstration} from './demonstration.js';
+import {resolveExecutionDisplay} from './execution-monitor.js';
 const desktopOutlineTabs=new Set();
 async function updatePageOutline(tabId, page, { returning = false } = {}) {
   if (!Number.isInteger(tabId)) return;
@@ -208,7 +209,7 @@ async function handleStudioChainJob(job) {
       await chrome.tabs.sendMessage(tab.id,{type:'flowdetect-page-outline-handoff',desktop:true}).catch(()=>{});
       run.desktopHandoffPrepared=true;
     }
-    return { ok: true, run: { id: run.id, status: run.status, currentStep: run.currentStep, totalSteps: run.totalSteps, message: run.lastMessage, mapExit:run.mapExit || null, capturedVariables:run.capturedVariables || {} } };
+    return { ok: true, run: { id: run.id, status: run.status, currentStep: run.currentStep, totalSteps: run.totalSteps, message: run.lastMessage, mapExit:run.mapExit || null, capturedVariables:run.capturedVariables || {}, feedbackEvents:run.feedbackEvents || [] } };
   }
   if (job.type !== "chain_start") return { ok: false, error: "Comando de encadeamento desconhecido." };
   if (!chainReservation || chainReservation !== job.chainId) throw new Error("A reserva do Chrome foi perdida. Confira a aba antes de reiniciar.");
@@ -223,6 +224,17 @@ async function handleStudioChainJob(job) {
     if (actual.origin !== expected.origin || actual.pathname !== expected.pathname) throw new Error("A aba do agente não está no endereço esperado.");
   }
   automation.entry_order = Number(job.entryOrder) || null;
+  if(job.executionMonitor){
+    const m=job.executionMonitor;
+    if(!['left','top','width','height'].every(k=>Number.isInteger(m[k]))||m.width<1||m.height<1)throw new Error('Tela de execução inválida.');
+    // Win32/Tauri reports physical pixels; Chrome windows uses logical coordinates.
+    const displays=await chrome.system.display.getInfo();
+    const target=resolveExecutionDisplay(m,displays);
+    if(!target)throw new Error('A tela de execução não está disponível no Chrome. Atualize a lista de telas.');
+    await chrome.windows.update(tab.windowId,{state:'normal'});
+    await chrome.windows.update(tab.windowId,{left:target.workArea.left,top:target.workArea.top,width:target.workArea.width,height:target.workArea.height});
+    await chrome.windows.update(tab.windowId,{state:'maximized'});
+  }
   if (automation.entry_order && !automation.steps.some(step => Number(step.source_order) === automation.entry_order)) throw new Error("Bloco de entrada não encontrado na exportação Chrome.");
   // Entry after a spreadsheet source cannot safely reconstruct the active row.
   if (automation.entry_order && automation.steps.some(step => ["loop_start", "spreadsheet_loop"].includes(step.type) || step.spreadsheet_loop) && Number(automation.steps[0].source_order)!==automation.entry_order) throw new Error("Em fluxos com loop, inicie pelo começo para preservar o contexto da planilha.");
@@ -353,6 +365,16 @@ async function checkAutomationScreen(raw, tabId) {
   const ready = Boolean(response?.ok && response.hasText && screenUrlMatches(response.url, guard.url));
   return { ready, tabId: tab.id, reason: ready ? "Tela da automacao identificada." :
     response?.ok ? `Aguardando o texto: ${guard.text}` : "Recarregue a pagina para a extensao identificar a tela." };
+}
+
+function pushExecutionFeedback(run,step,phase){
+  const serial=(Number(run.feedbackSerial)||0)+1;run.feedbackSerial=serial;
+  const title=String(step.title||step.type||'Bloco').slice(0,100);
+  const feedback={serial,order:Number(step.source_order)||0,title,engine:'chrome',phase,
+    image_ref:String(step.sync_image_ref||'').slice(0,500),
+    recognition:['ocr_text','visual_match','element_action'].includes(step.type),
+    validation:!!step.sync_validation||/^valida[çc][ãa]o/i.test(title)};
+  run.feedbackEvents=[...(run.feedbackEvents||[]),feedback].slice(-64);
 }
 
 function createRun(automation, tabId, startRow = 1, loopIncludedIndices = null, loopExcludedRows = []) {
@@ -1613,13 +1635,17 @@ async function executeRange(run, steps, start, end, pairs, indexes, depth = 0) {
       continue;
     }
     run.currentStep += 1;
+    pushExecutionFeedback(run,step,step.sync_validation||/^valida[çc][ãa]o/i.test(String(step.title||''))?'validation':['ocr_text','visual_match','element_action'].includes(step.type)?'searching':'running');
     run.recentSteps = [...(run.recentSteps || []), {
       serial: run.currentStep, index, state: "running"
     }].slice(-4);
     await persistRun(run);
     await addLog(run, `Bloco ${step.source_order || index + 1}: ${step.type}.`);
+    let executionStepCompleted=false;
     try {
       const output = await executeStep(run, step);
+      executionStepCompleted=true;
+      pushExecutionFeedback(run,step,typeof output==='object'&&output.level==='warning'?'not_found':'found');
       const message = typeof output === "object" ? output.message : output;
       const flow = typeof output === "object" ? output.flow : step.on_success;
       const nextIndex = mapPathActionToIndex(run, flow, indexes, indexes.nextByIndex.get(index));
@@ -1646,6 +1672,7 @@ async function executeRange(run, steps, start, end, pairs, indexes, depth = 0) {
       await waitForRouteDelay(run, flow);
       index = nextIndex;
     } catch (error) {
+      pushExecutionFeedback(run,step,run.cancelled?'stopped':executionStepCompleted||error?.flowdetectCaptureUnavailable||error?.flowdetectContentRuntimeMismatch?'failed':['ocr_text','visual_match','element_action'].includes(step.type)?'not_found':'failed');
       if(step.type==='table_read'){
         const phase={click:'Abrir guia',return:'Voltar à lista',export:'Consolidar dados'}[step.table?.mode]||(step.table?.accumulate?'Ler detalhe':'Ler lista');
         const key=run.tableContexts?.[step.table?.traversal_id]?.key||run.spreadsheetLoop?.rowData?.['Número da Guia']||run.dataSource?.values?.[run.spreadsheetLoop?.row]||'';

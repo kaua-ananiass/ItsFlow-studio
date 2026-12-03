@@ -40,6 +40,7 @@ module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
 executor=module.ExecutorAutomacao.__new__(module.ExecutorAutomacao)
 executor.eventos=[{'ordem':1,'tipo':'texto_livre','texto':'teste','sequencia':'web','detalhes':{}}]
 executor.arquivo_mapeamento=root/'mapeamento_teclado.json'
+executor.contexto_execucao_alvo={}
 executor.cancelamento_solicitado=lambda:False
 executor.obter_contexto_linha_loop=lambda _:{}
 with tempfile.TemporaryDirectory() as temp:

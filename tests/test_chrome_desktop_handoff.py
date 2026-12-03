@@ -27,7 +27,7 @@ class HandoffTests(unittest.TestCase):
             executor.executar_evento({'tipo':'abrir_programa'})
             executor.executar_evento({'tipo':'clicar_imagem'})
             executor.analisar_com_cursor_flow(True)
-        output.assert_called_once_with('EXECUTION_SURFACE|desktop',flush=True)
+        self.assertEqual([call.args[0] for call in output.call_args_list if call.args[0].startswith('EXECUTION_SURFACE|')],['EXECUTION_SURFACE|desktop'])
         pulse.assert_not_called();analysis.assert_not_called()
         self.assertTrue(executor._superficie_desktop_ativa)
         self.assertEqual(executor._executar_evento_com_cursor.call_count,2)

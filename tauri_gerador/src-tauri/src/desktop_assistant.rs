@@ -5,8 +5,18 @@ const WINDOW:&str="desktop-assistant";
 struct Companion{child:Child,input:Arc<Mutex<ChildStdin>>,snapshot:Value}
 static COMPANION:Mutex<Option<Companion>>=Mutex::new(None);
 static TEST_BUSY:AtomicBool=AtomicBool::new(false);
+static AUTOMATION_LAUNCH_BUSY:AtomicBool=AtomicBool::new(false);
+static AUTOMATION_REQUEST:Mutex<Option<(String,std::sync::mpsc::Sender<Value>)>>=Mutex::new(None);
+struct AutomationLaunchGuard;
+impl Drop for AutomationLaunchGuard{fn drop(&mut self){AUTOMATION_LAUNCH_BUSY.store(false,Ordering::SeqCst);}}
 struct TestGuard;
 impl Drop for TestGuard{fn drop(&mut self){TEST_BUSY.store(false,Ordering::SeqCst);}}
+
+fn selected_probe_monitor(monitors:&Value,id:Option<&str>)->Result<Value,String>{
+    let id=id.filter(|s|!s.is_empty()).ok_or("Escolha a tela onde deseja testar o reconhecimento.")?;
+    monitors.as_array().and_then(|items|items.iter().find(|m|m["id"].as_str()==Some(id))).cloned()
+        .ok_or_else(||"A tela escolhida foi desconectada ou mudou de resolução. Atualize as telas e escolha novamente.".into())
+}
 
 #[cfg(windows)]
 const OVERLAY_SUBCLASS:usize=0x53594E43;
@@ -130,6 +140,11 @@ fn set_overlay_visible(window:&tauri::WebviewWindow,visible:bool){
 fn create_window(app:&AppHandle)->Result<tauri::WebviewWindow,String>{
     if let Some(window)=app.get_webview_window(WINDOW){return Ok(window);}
     let window=tauri::WebviewWindowBuilder::new(app,WINDOW,tauri::WebviewUrl::App("desktop-assistant.html".into()))
+        .on_page_load(|webview,payload|{
+            if matches!(payload.event(),tauri::webview::PageLoadEvent::Finished)&&EXECUTION_REUSES_COMPANION.load(Ordering::SeqCst){
+                let _=webview.eval(&execution_notch_start_script(EXECUTION_GENERATION.load(Ordering::SeqCst)));
+            }
+        })
         .title("itsflow Assistente").inner_size(420.,740.).decorations(false).transparent(true)
         .background_color(tauri::webview::Color(0,0,0,0)).always_on_top(true).skip_taskbar(true)
         .resizable(false).shadow(false).focused(false).visible(false).build().map_err(|error|error.to_string())?;
@@ -158,11 +173,13 @@ fn replay_aura(app:&AppHandle){
 }
 
 fn hide_surfaces(app:&AppHandle){
+    if EXECUTION_REUSES_COMPANION.load(Ordering::SeqCst){return;}
     if let Some(window)=app.get_webview_window(WINDOW){set_overlay_visible(&window,false);}
     for edge in AURA_EDGES{if let Some(window)=app.get_webview_window(&format!("assistant-aura-{edge}")){set_overlay_visible(&window,false);}}
 }
 
 fn capture_passthrough(app:&AppHandle,capturing:bool){
+    if EXECUTION_REUSES_COMPANION.load(Ordering::SeqCst){return;}
     if let Some(window)=app.get_webview_window(WINDOW){
         let _=window.set_ignore_cursor_events(capturing);
         prepare_overlay(&window);
@@ -183,6 +200,7 @@ fn raise_capture_surfaces(app:&AppHandle){
 }
 
 fn layout(app:&AppHandle,open:bool){
+    if EXECUTION_REUSES_COMPANION.load(Ordering::SeqCst){return;}
     let Some(window)=app.get_webview_window(WINDOW)else{return};
     prepare_overlay(&window);
     let monitor=app.get_webview_window("main").and_then(|main|main.current_monitor().ok().flatten()).or_else(||window.primary_monitor().ok().flatten());
@@ -203,7 +221,7 @@ fn layout(app:&AppHandle,open:bool){
         if resized{if let Ok(hwnd)=window.hwnd(){unsafe{
                 // Clip both painting and hit-testing to the compact notch;
                 // the fixed-width transparent sides must not block desktop tabs.
-                let notch_width=if open{target_size.width as i32}else{(218.*scale).round().min(target_size.width as f64)as i32};
+                let notch_width=if open{target_size.width as i32}else{(254.*scale).round().min(target_size.width as f64)as i32};
                 let left=(target_size.width as i32-notch_width)/2;
                 let region=CreateRectRgn(left,0,left+notch_width,target_size.height as i32);
                 if !region.is_invalid()&&SetWindowRgn(HWND(hwnd.0 as _),region,false)==0{let _=DeleteObject(region);}
@@ -264,6 +282,14 @@ fn valid_assistant_control(op:&str)->bool{
 #[cfg(test)]
 mod section_control_tests{
     #[test]
+    fn test_monitor_must_match_current_physical_topology(){
+        let monitors=serde_json::json!([{"id":"-1920:0:1920:1080","left":-1920,"top":0,"width":1920,"height":1080}]);
+        let selected=super::selected_probe_monitor(&monitors,Some("-1920:0:1920:1080")).unwrap();
+        assert_eq!(selected["left"],-1920);
+        assert!(super::selected_probe_monitor(&monitors,Some("old-monitor")).is_err());
+        assert!(super::selected_probe_monitor(&monitors,None).is_err());
+    }
+    #[test]
     fn section_selection_passes_the_native_command_boundary(){
         assert!(super::valid_assistant_control("destination"));
         assert!(super::valid_assistant_control("confirm"));
@@ -275,6 +301,42 @@ mod section_control_tests{
 pub async fn desktop_assistant_action(app:AppHandle,request:Value)->Result<Value,String>{
     let op=request["op"].as_str().unwrap_or("status");
     if op=="drag"{return Ok(serde_json::json!({"accepted":true}));}
+    if op=="automation_run_valid"||op=="automation_run_result"{
+        let mut pending=AUTOMATION_REQUEST.lock().map_err(|_|"Execução indisponível")?;
+        let valid=pending.as_ref().is_some_and(|(id,_)|Some(id.as_str())==request["request_id"].as_str());
+        if !valid{return Err("Solicitação expirada. Abra Automações e execute novamente.".into());}
+        if op=="automation_run_result"{if let Some((_,sender))=pending.take(){let _=sender.send(request.clone());}}
+        // The existing assistant window morphs when execution starts; never hide it here.
+        return Ok(serde_json::json!({"accepted":true}));
+    }
+    if ["automation_catalog","automation_preview","automation_run"].contains(&op){
+        {
+            let guard=COMPANION.lock().map_err(|_|"Assistente indisponível")?;
+            let companion=guard.as_ref().ok_or("Abra o assistente no Studio.")?;
+            if companion.snapshot["busy"]==true||companion.snapshot["capturing"]==true{return Err("Aguarde a etapa atual.".into());}
+        }
+        let root=workspace_root(&app);
+        if op=="automation_catalog"{
+            return tauri::async_runtime::spawn_blocking(move||run_helper_json(&root,&["automation-library-list".into()])).await.map_err(|e|e.to_string())?;
+        }
+        let id=request["id"].as_str().filter(|s|!s.is_empty()&&s.len()<=120).ok_or("Escolha uma automação disponível.")?.to_string();
+        if op=="automation_preview"{
+            return tauri::async_runtime::spawn_blocking(move||run_helper_json(&root,&["automation-companion-preview".into(),"--id".into(),id])).await.map_err(|e|e.to_string())?;
+        }
+        if AUTOMATION_LAUNCH_BUSY.compare_exchange(false,true,Ordering::SeqCst,Ordering::SeqCst).is_err(){return Err("Já existe uma execução sendo iniciada.".into());}
+        let _launch_guard=AutomationLaunchGuard;
+        if *app.state::<RuntimeState>().running.lock().map_err(|_|"Execução indisponível")?||get_remote_agent_snapshot(&root)["snapshot"]["running"]==true{return Err("Pare a automação atual antes de iniciar outra.".into());}
+        let token=format!("companion-{}",now_millis());let (sender,receiver)=std::sync::mpsc::channel();
+        *AUTOMATION_REQUEST.lock().map_err(|_|"Execução indisponível")?=Some((token.clone(),sender));
+        let dispatched=app.emit_to("main","companion-execution-request",serde_json::json!({"request_id":token,"id":id,"revision":request["revision"]}));
+        if let Err(error)=dispatched{if let Ok(mut p)=AUTOMATION_REQUEST.lock(){*p=None;}return Err(error.to_string());}
+        let response=tauri::async_runtime::spawn_blocking(move||receiver.recv_timeout(Duration::from_secs(90))).await.map_err(|e|e.to_string())?;
+        if let Ok(mut p)=AUTOMATION_REQUEST.lock(){if p.as_ref().is_some_and(|(id,_)|id==&token){*p=None;}}
+        let response=response.map_err(|_|"O Studio não respondeu ao pedido de execução. Reabra o Studio e tente novamente.")?;
+        if response["ok"]!=true{layout(&app,true);return Err(response["error"].as_str().unwrap_or("Não foi possível iniciar a automação.").to_string());}
+        if let Ok(guard)=COMPANION.lock(){if let Some(companion)=guard.as_ref(){let _=send(&companion.input,&serde_json::json!({"op":"collapse"}));}}
+        return Ok(serde_json::json!({"accepted":true}));
+    }
     if op=="test_catalog"||op=="test_block"{
         let (automation,input)={
             let guard=COMPANION.lock().map_err(|_|"Assistente indisponível")?;
@@ -284,7 +346,9 @@ pub async fn desktop_assistant_action(app:AppHandle,request:Value)->Result<Value
         };
         let root=workspace_root(&app);
         if op=="test_catalog"{
-            return tauri::async_runtime::spawn_blocking(move||run_helper_json(&root,&["map-paths".into(),"--request".into(),serde_json::json!({"action":"demonstration_tests","automation_id":automation}).to_string()])).await.map_err(|e|e.to_string())?;
+            let monitors=live_execution::execution_monitors(app.clone())?;
+            let mut catalog=tauri::async_runtime::spawn_blocking(move||run_helper_json(&root,&["map-paths".into(),"--request".into(),serde_json::json!({"action":"demonstration_tests","automation_id":automation}).to_string()])).await.map_err(|e|e.to_string())??;
+            catalog["monitors"]=monitors;return Ok(catalog);
         }
         if TEST_BUSY.compare_exchange(false,true,Ordering::SeqCst,Ordering::SeqCst).is_err(){return Err("Já existe um teste em andamento.".into());}
         let _test_guard=TestGuard;
@@ -292,10 +356,12 @@ pub async fn desktop_assistant_action(app:AppHandle,request:Value)->Result<Value
         let mut payload=request.clone();payload["action"]=serde_json::json!("demonstration_tests");payload["automation_id"]=automation;
         if !payload["order"].is_u64()||!payload["revision"].is_string()||!payload["block_id"].is_string(){return Err("Atualize a lista de blocos antes de testar.".into());}
         let folder=root.clone();
-        let target=tauri::async_runtime::spawn_blocking(move||run_helper_json(&folder,&["map-paths".into(),"--request".into(),payload.to_string()])).await.map_err(|e|e.to_string())??;
+        let mut target=tauri::async_runtime::spawn_blocking(move||run_helper_json(&folder,&["map-paths".into(),"--request".into(),payload.to_string()])).await.map_err(|e|e.to_string())??;
         let mode=request["mode"].as_str().unwrap_or("screen");
         let capability=if mode=="chrome"{"test_chrome"}else if mode=="screen"{"test_screen"}else{return Err("Escolha Tela ou Chrome.".into());};
         if target["block"][capability]!=true{return Err("Este reconhecimento não possui alvo configurado para este tipo de teste.".into());}
+        let monitor=if mode=="screen"{selected_probe_monitor(&live_execution::execution_monitors(app.clone())?,request["monitor_id"].as_str())?}else{Value::Null};
+        if mode=="screen"{target["worker"]["monitor"]=monitor.clone();}
         send(&input,&serde_json::json!({"op":"test_begin","order":request["order"]}))?;
         // Fold the panel before looking at the target; keep the passive notch visible.
         let chrome_mode=mode=="chrome";let target_copy=target.clone();
@@ -314,6 +380,7 @@ pub async fn desktop_assistant_action(app:AppHandle,request:Value)->Result<Value
         let mut outcome=match result{Ok(v)=>v,Err(e)=>serde_json::json!({"ok":false,"error":e})};
         outcome["order"]=request["order"].clone();outcome["mode"]=request["mode"].clone();
         outcome["revision"]=target["revision"].clone();
+        outcome["monitor_id"]=monitor["id"].clone();outcome["monitor_name"]=monitor["name"].clone();
         send(&input,&serde_json::json!({"op":"test_finish","result":outcome}))?;
         return Ok(outcome);
     }
@@ -409,7 +476,7 @@ fn start(app:AppHandle)->Result<Value,String>{
                 "state"=>{
                     let snapshot=packet["state"].clone();let open=snapshot["open"]!=false;
                     let changed=if let Ok(mut state)=COMPANION.lock(){if let Some(companion)=state.as_mut(){let changed=companion.snapshot["open"]!=snapshot["open"]||companion.snapshot["capturing"]!=snapshot["capturing"]||companion.snapshot["testing"]!=snapshot["testing"];companion.snapshot=snapshot.clone();changed}else{false}}else{false};
-                    if changed{capture_passthrough(&app,snapshot["capturing"]==true||snapshot["testing"]==true);layout(&app,open);}else if let Some(window)=app.get_webview_window(WINDOW){set_overlay_visible(&window,true);}
+                    if changed{capture_passthrough(&app,snapshot["capturing"]==true||snapshot["testing"]==true);layout(&app,open);}else if !EXECUTION_REUSES_COMPANION.load(Ordering::SeqCst){if let Some(window)=app.get_webview_window(WINDOW){set_overlay_visible(&window,true);}}
                     let _=app.emit_to(WINDOW,"desktop-assistant-state",snapshot);
                 },
                 "hide"|"closed"=>{if packet["type"]=="closed"{if let Ok(mut state)=COMPANION.lock(){if let Some(companion)=state.as_mut(){companion.snapshot["closed"]=serde_json::json!(true);}}}hide_surfaces(&app);},
@@ -438,33 +505,94 @@ fn start(app:AppHandle)->Result<Value,String>{
 
 // Execution uses the same passive surfaces as Sync, with its own lifecycle.
 static EXECUTION_APP:OnceLock<AppHandle>=OnceLock::new();
-static EXECUTION_QUEUE:OnceLock<std::sync::mpsc::Sender<bool>>=OnceLock::new();
+enum ExecutionFeedback{State(Value),Finish(bool,i32),Hide(u64)}
+static EXECUTION_QUEUE:OnceLock<std::sync::mpsc::Sender<ExecutionFeedback>>=OnceLock::new();
+static EXECUTION_STATUS:Mutex<Option<Value>>=Mutex::new(None);
+static EXECUTION_REUSES_COMPANION:AtomicBool=AtomicBool::new(false);
 static EXECUTION_VISIBLE:AtomicBool=AtomicBool::new(false);
+static EXECUTION_ACTIVE:AtomicBool=AtomicBool::new(false);
 static EXECUTION_GENERATION:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 pub fn init_execution_surface(app:AppHandle){
     if EXECUTION_APP.set(app.clone()).is_err(){return;}
     let (sender,receiver)=std::sync::mpsc::channel();let _=EXECUTION_QUEUE.set(sender);
     // One owner preserves entry/exit order, including rapid Chrome/Desktop hops.
-    thread::spawn(move||{for visible in receiver{render_execution_surface(&app,visible);}});
+    thread::spawn(move||{for message in receiver{match message{
+        ExecutionFeedback::State(state)=>render_execution_status(&app,state),
+        ExecutionFeedback::Hide(generation)=>{if EXECUTION_GENERATION.load(Ordering::SeqCst)==generation{render_execution_surface(&app,"end");}}
+        ExecutionFeedback::Finish(success,code)=>{
+            EXECUTION_ACTIVE.store(false,Ordering::SeqCst);
+            render_execution_status(&app,serde_json::json!({"phase":if success{"done"}else if code==-9{"stopped"}else{"failed"}}));
+            let generation=EXECUTION_GENERATION.load(Ordering::SeqCst);
+            thread::spawn(move||{thread::sleep(Duration::from_millis(1800));if let Some(queue)=EXECUTION_QUEUE.get(){let _=queue.send(ExecutionFeedback::Hide(generation));}});
+        }
+    }}});
 }
 
 fn execution_notch_start_script(generation:u64)->String{
-    format!("window.__itsflowExecutionStart={generation};window.startExecutionNotch?.({generation});")
+    let state=EXECUTION_STATUS.lock().ok().and_then(|s|s.clone()).unwrap_or_else(||serde_json::json!({"engine":"desktop","phase":"running"}));
+    format!("window.__itsflowExecutionState={state};window.__itsflowExecutionStart={generation};window.__itsflowCompanionExecution=true;window.setCompanionExecution?.(true);window.startExecutionNotch?.({generation});window.updateExecutionNotch?.({state});")
+}
+pub fn execution_started(){
+    execution_status(serde_json::json!({"phase":"starting","engine":"pending","order":0,"title":"","monitor":null,"recognition":false,"validation":false}));
+}
+pub fn execution_finished(success:bool,code:i32){if let Some(queue)=EXECUTION_QUEUE.get(){let _=queue.send(ExecutionFeedback::Finish(success,code));}}
+pub fn execution_status(state:Value){if let Some(queue)=EXECUTION_QUEUE.get(){let _=queue.send(ExecutionFeedback::State(state));}}
+fn render_execution_status(app:&AppHandle,state:Value){
+    let phase=state["phase"].as_str().unwrap_or("running");
+    if !["starting","running","searching","validation","found","not_found","done","failed","stopped"].contains(&phase){return;}
+    if phase=="starting"{
+        EXECUTION_ACTIVE.store(true,Ordering::SeqCst);
+        let reuse=app.get_webview_window(WINDOW).is_some()&&COMPANION.lock().ok().is_some_and(|c|c.as_ref().is_some_and(|c|c.snapshot["closed"]!=true));
+        EXECUTION_REUSES_COMPANION.store(reuse,Ordering::SeqCst);
+    }
+    if !EXECUTION_ACTIVE.load(Ordering::SeqCst)&&!["starting","done","failed","stopped"].contains(&phase){return;}
+    let previous=if phase=="starting"{serde_json::json!({})}else{EXECUTION_STATUS.lock().ok().and_then(|s|s.clone()).unwrap_or_else(||serde_json::json!({}))};
+    let mut next=previous.clone();if let (Some(base),Some(update))=(next.as_object_mut(),state.as_object()){for (k,v) in update{base.insert(k.clone(),v.clone());}}
+    let changed_block=state.get("order").is_some()&&(state["order"]!=previous["order"]||state["engine"]!=previous["engine"]);
+    if changed_block&&state.get("image_ref").is_none(){next["image_ref"]=Value::Null;}
+    let image_ref=next["image_ref"].as_str().unwrap_or("");
+    if phase=="starting"||phase=="done"||image_ref.is_empty(){next["preview_src"]=Value::Null;}
+    else if changed_block||next["image_ref"]!=previous["image_ref"]{
+        // Only local image assets are resolved, once per block/reference change.
+        let normalized=image_ref.replace('\\',"/");
+        let name=normalized.rsplit('/').next().unwrap_or("");
+        next["preview_src"]=get_recognition_image_preview(app.clone(),name.to_string()).ok()
+            .and_then(|v|v["src"].as_str().filter(|s|s.len()<=4*1024*1024).map(|s|Value::String(s.into()))).unwrap_or(Value::Null);
+    }
+    if let Ok(mut current)=EXECUTION_STATUS.lock(){*current=Some(next.clone());}
+    let engine=next["engine"].as_str().unwrap_or("desktop");
+    if !["done","failed","stopped"].contains(&phase)&&(!EXECUTION_VISIBLE.load(Ordering::SeqCst)||previous["engine"]!=next["engine"]){render_execution_surface(app,engine);}
+    let label=if EXECUTION_REUSES_COMPANION.load(Ordering::SeqCst){WINDOW}else{"execution-notch"};
+    if let Some(w)=app.get_webview_window(label){let _=w.eval(&format!("window.__itsflowExecutionState={next};window.updateExecutionNotch?.({next});"));}
+    let _=app.emit("execution-notch-state",next.clone());
+    let _=app.emit("execution-block-state",next);
 }
 pub fn execution_surface_line(line:&str)->bool{
+    if let Some(json)=line.trim().strip_prefix("EXECUTION_STATE|"){
+        if let Ok(state)=serde_json::from_str::<Value>(json){execution_status(state);}return true;
+    }
     let Some(state)=line.trim().strip_prefix("EXECUTION_SURFACE|")else{return false};
     if !["desktop","chrome","end"].contains(&state){return false;}
-    execution_surface(state=="desktop");true
+    // The child can close its browser session before process exit. Keep the
+    // notch until the parent supplies the real completion result.
+    if state!="end"{execution_status(serde_json::json!({"engine":state,"phase":"running"}));}true
 }
-pub fn execution_surface(visible:bool){
-    if let Some(queue)=EXECUTION_QUEUE.get(){let _=queue.send(visible);}
-}
-fn render_execution_surface(app:&AppHandle,visible:bool){
+fn render_execution_surface(app:&AppHandle,engine:&str){
+    let visible=engine!="end";
     EXECUTION_VISIBLE.store(visible,Ordering::SeqCst);
     let generation=EXECUTION_GENERATION.fetch_add(1,Ordering::SeqCst)+1;
     // This function runs on the dedicated worker, never the WebView2 main thread.
     let target=app.clone();
         if !visible{
+            if EXECUTION_REUSES_COMPANION.swap(false,Ordering::SeqCst){
+                if let Ok(mut guard)=COMPANION.lock(){if let Some(c)=guard.as_mut(){c.snapshot["open"]=serde_json::json!(false);let _=send(&c.input,&serde_json::json!({"op":"collapse"}));}}
+                if let Some(w)=target.get_webview_window(WINDOW){
+                    let _=w.eval("window.__itsflowCompanionExecution=false;delete window.__itsflowExecutionState;delete window.__itsflowExecutionStart;window.setCompanionExecution?.(false);");
+                    let _=w.set_ignore_cursor_events(false);
+                }
+                let live=COMPANION.lock().ok().is_some_and(|c|c.as_ref().is_some_and(|c|c.snapshot["closed"]!=true));
+                if live{layout(&target,false);}else{hide_surfaces(&target);}
+            }
             for label in AURA_EDGES.iter().map(|e|format!("execution-aura-{e}")).chain(std::iter::once("execution-notch".into())){
                 if let Some(w)=target.get_webview_window(&label){let _=w.eval("window.stopItsflowAura?.();document.body.classList.add('execution-leave');");}
             }
@@ -475,16 +603,23 @@ fn render_execution_surface(app:&AppHandle,visible:bool){
                 });
             });return;
         }
-        let monitor=target.get_webview_window("main").and_then(|w|w.current_monitor().ok().flatten()).or_else(||target.primary_monitor().ok().flatten());
+        let selected=EXECUTION_STATUS.lock().ok().and_then(|s|s.as_ref().map(|v|v["monitor"].clone()));
+        let monitor=target.available_monitors().ok().and_then(|items|items.into_iter().find(|m|selected.as_ref().is_some_and(|s|s["left"].as_i64()==Some(m.position().x as i64)&&s["top"].as_i64()==Some(m.position().y as i64))))
+            .or_else(||target.get_webview_window("main").and_then(|w|w.current_monitor().ok().flatten())).or_else(||target.primary_monitor().ok().flatten());
         let Some(monitor)=monitor else{return};
-        let notch=if let Some(w)=target.get_webview_window("execution-notch"){Some(w)}else{
+        let reuse=EXECUTION_REUSES_COMPANION.load(Ordering::SeqCst);
+        let notch=if reuse{
+            if let Some(old)=target.get_webview_window("execution-notch"){set_overlay_visible(&old,false);}
+            for edge in AURA_EDGES{if let Some(w)=target.get_webview_window(&format!("assistant-aura-{edge}")){set_overlay_visible(&w,false);}}
+            target.get_webview_window(WINDOW)
+        }else if let Some(w)=target.get_webview_window("execution-notch"){Some(w)}else{
             tauri::WebviewWindowBuilder::new(&target,"execution-notch",tauri::WebviewUrl::App("execution-notch.html".into()))
                 .on_page_load(|webview,payload|{
                     if matches!(payload.event(),tauri::webview::PageLoadEvent::Finished)&&EXECUTION_VISIBLE.load(Ordering::SeqCst){
                         let _=webview.eval(&execution_notch_start_script(EXECUTION_GENERATION.load(Ordering::SeqCst)));
                     }
                 })
-                .title("Sync - Executando no Desktop").inner_size(270.,64.).decorations(false).transparent(true)
+                .title("Sync - Execução assistida").inner_size(320.,82.).decorations(false).transparent(true)
                 .background_color(tauri::webview::Color(0,0,0,0)).always_on_top(true).skip_taskbar(true)
                 .resizable(false).shadow(false).focused(false).visible(false).build().ok().map(|w|{install_overlay_frame_guard(&w);w})
         };
@@ -492,10 +627,21 @@ fn render_execution_surface(app:&AppHandle,visible:bool){
             prepare_overlay(&w);
             if w.set_ignore_cursor_events(true).is_ok(){
                 let scale=monitor.scale_factor();let pos=monitor.position();let size=monitor.size();
-                let _=w.set_position(tauri::PhysicalPosition::new(pos.x+(size.width as f64-270.*scale).round()as i32/2,pos.y));
+                let width=if reuse{420.0}else{320.0};
+                let _=w.set_size(tauri::LogicalSize::new(width,82.));
+                #[cfg(windows)]if reuse{use windows::Win32::Graphics::Gdi::{CreateRectRgn,DeleteObject,SetWindowRgn};if let Ok(hwnd)=w.hwnd(){unsafe{
+                    let left=((width-320.)*scale/2.).round()as i32;
+                    let region=CreateRectRgn(left,0,left+(320.*scale).round()as i32,(82.*scale).round()as i32);
+                    if !region.is_invalid()&&SetWindowRgn(HWND(hwnd.0 as _),region,false)==0{let _=DeleteObject(region);}
+                }}}
+                let _=w.set_position(tauri::PhysicalPosition::new(pos.x+(size.width as f64-width*scale).round()as i32/2,pos.y));
                 #[cfg(windows)]{use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity,WDA_EXCLUDEFROMCAPTURE};if let Ok(hwnd)=w.hwnd(){unsafe{let _=SetWindowDisplayAffinity(HWND(hwnd.0 as _),WDA_EXCLUDEFROMCAPTURE);}}}
                 let _=w.eval(&execution_notch_start_script(generation));set_overlay_visible(&w,true);
             }
+        }
+        if engine!="desktop"{
+            for edge in AURA_EDGES{if let Some(w)=target.get_webview_window(&format!("execution-aura-{edge}")){let _=w.eval("window.stopItsflowAura?.();");set_overlay_visible(&w,false);}}
+            return;
         }
         show_auras(&target,&monitor,"execution-aura");
         let started=aura_started();

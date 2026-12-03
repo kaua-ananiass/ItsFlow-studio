@@ -2,9 +2,11 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Permite a interface do gerador usar invoke.",
-  "windows": ["main", "desktop-assistant"],
+  "windows": ["main", "desktop-assistant", "execution-display"],
   "permissions": [
     "core:default",
+    "core:window:allow-set-fullscreen",
+    "core:window:allow-close",
     "dialog:default"
   ]
 }
