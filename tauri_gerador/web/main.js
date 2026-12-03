@@ -8,6 +8,8 @@ import {initChatGPT} from './chatgpt.js';
 import {initGoogleWorkspace} from './google-workspace.js';
 import {revealWorkspace} from './workspace-transition.js';
 import {initInterfaceZoom} from './interface-zoom.js';
+import {createExecutionMonitors} from './execution-monitors.js';
+let executionMonitors = null;
 
 let chatWorkspace = null;
 let chatMapWorkspace = null;
@@ -69,6 +71,12 @@ document.addEventListener('load', event => {
   }
 }, true);
 let chatEditorContext=null;
+if(document.readyState==='loading')window.addEventListener('DOMContentLoaded',initExecutionMonitors,{once:true});
+else queueMicrotask(initExecutionMonitors);
+function initExecutionMonitors(){
+  executionMonitors=createExecutionMonitors({invoke,isRunning:()=>state.assist.mode==='running'||!!state.testLaunchPending,onError:e=>setMessage(String(e.message||e),'error')});
+  executionMonitors.init().catch(e=>console.warn('Monitores de execução:',e));
+}
 function isCommandMapVisible(){return state.activeTab === "commands" || !!chatMapWorkspace?.isVisible();}
 
 const AGENTS_STORAGE_KEY = "flowdetect_agents_vms_v1";
@@ -1106,6 +1114,7 @@ function hideNativeHypervSurface(repeat = false) {
 }
 
 function setWorkspaceTab(tabName) {
+  if(tabName==='live')tabName='assist';
   if (tabName === "remote-control") {
     tabName = "agents";
     state.agents.activeView = "automations";
@@ -2627,10 +2636,12 @@ function shouldMinimizeExecutionWindow() {
 }
 
 function serializeAssistTargetContext(target) {
+  const monitor=executionMonitors?.monitorContext();
   if (!target?.hwnd || !target?.title) {
-    return undefined;
+    return monitor?JSON.stringify({execution_monitor:monitor}):undefined;
   }
   return JSON.stringify({
+    execution_monitor: monitor,
     target_enabled: true,
     target_hwnd: Number(target.hwnd),
     target_title: String(target.title).trim(),
@@ -3537,6 +3548,7 @@ async function clearAssistTargetWindow(options = {}) {
 }
 
 async function ensureAssistTargetReadyForExecution() {
+  await executionMonitors?.validate();
   if (!state.assistTarget.enabled) {
     return null;
   }
@@ -3548,6 +3560,7 @@ async function ensureAssistTargetReadyForExecution() {
 }
 
 function updateAssistProgressUI() {
+  executionMonitors?.publish();
   const assist = state.assist;
   const resolution = state.login.resolution || captureLoginResolution();
   const resolutionLabel = `${resolution.screenWidth || 0} x ${resolution.screenHeight || 0}`;
@@ -3594,6 +3607,7 @@ function updateAssistProgressUI() {
   assistProgressMeta.textContent =
     assist.total > 0 ? `${assist.current}/${assist.total} passos observados.` : "Nenhum passo em execucao.";
 }
+
 
 function renderAssistLogs() {
   if (!assistLogList) {
@@ -3756,6 +3770,7 @@ function setAssistMenuOpen(open,restoreFocus=false){
 }
 
 function renderAssistExecutionMap() {
+  executionMonitors?.publish();
   syncAssistAutomationName();
   const events=getAssistRoadmapEvents();syncAssistTheme();
   const signature=JSON.stringify([state.library.activeId,events.map(event=>[event.id,event.order,event.sequence])]);
@@ -4801,6 +4816,7 @@ async function startQuickTestExecution(forceAssist = false) {
     triggerSuccessPulse(fromAssist ? assistQuickButton : testOnceButton);
     setBusy("Pronto");
     setMessage(normalizeExecutionFeedbackMessage(result), "success");
+    return true;
   } catch (error) {
     setBusy("Erro");
     setTestExecutionState(false);
@@ -4820,8 +4836,7 @@ async function startLoopTestExecution(forceAssist = false) {
   const fromAssist = forceAssist || assistPanel.classList.contains("is-active");
   try {
     if (!hasSpreadsheetLoopBlock()) {
-      await startQuickTestExecution(forceAssist);
-      return;
+      return await startQuickTestExecution(forceAssist);
     }
     if (!(await ensureCommandMapPreparedForExecution({
       actionLabel: "executar a automacao",
@@ -4904,6 +4919,7 @@ async function startLoopTestExecution(forceAssist = false) {
     triggerSuccessPulse(fromAssist ? assistQuickButton : testOnceButton);
     setBusy("Pronto");
     setMessage(normalizeExecutionFeedbackMessage(result), "success");
+    return true;
   } catch (error) {
     setBusy("Erro");
     setTestExecutionState(false);
@@ -4939,10 +4955,37 @@ async function stopCurrentTestExecution() {
 
 async function startAutoExecution(forceAssist = false) {
   if (hasSpreadsheetLoopBlock()) {
-    await startLoopTestExecution(forceAssist);
-    return;
+    return await startLoopTestExecution(forceAssist);
   }
-  await startQuickTestExecution(forceAssist);
+  return await startQuickTestExecution(forceAssist);
+}
+
+let companionExecutionPending=false;
+async function runCompanionAutomation(request){
+  if(companionExecutionPending)throw Error('Já existe uma execução sendo iniciada pelo assistente.');
+  companionExecutionPending=true;
+  try{
+    if(state.testLaunchPending||isTestExecutionActive())throw Error('Pare a automação atual antes de iniciar outra.');
+    await persistCommandMapDraftsForExecution();
+    await executionMonitors?.validate();
+    await invoke('desktop_assistant_action',{request:{op:'automation_run_valid',request_id:request.request_id}});
+    const library=await invoke('list_saved_automations');
+    const item=(library.items||[]).find(item=>item.id===request.id);
+    if(!item||!Number(item.command_count))throw Error('A automação foi removida ou não possui blocos. Atualize a lista.');
+    if(request.revision){
+      const preview=await invoke('desktop_assistant_action',{request:{op:'automation_preview',id:request.id}});
+      if(preview.revision!==request.revision)throw Error('O mapa desta automação mudou. Vire o card novamente para atualizar a prévia antes de executar.');
+    }
+    if(state.testLaunchPending||isTestExecutionActive())throw Error('Outra automação iniciou durante a preparação. Aguarde a conclusão.');
+    const opened=await invoke('open_saved_automation',{id:request.id});
+    state.insertPanel=null;applyPersistedRoadmap(opened);
+    await refreshAutomationLibrary();await refreshWorkbookMeta();await refreshTestLoopData();
+    setWorkspaceTab('assist');
+    await invoke('desktop_assistant_action',{request:{op:'automation_run_valid',request_id:request.request_id,collapse:true}});
+    if(state.testLaunchPending||isTestExecutionActive())throw Error('Outra automação iniciou durante a preparação. Aguarde a conclusão.');
+    if(!await startAutoExecution(true))throw Error(messageBar?.textContent||'Não foi possível iniciar a execução assistida.');
+    return true;
+  }finally{companionExecutionPending=false;}
 }
 
 window.handleExecuteClick = () => {
@@ -25564,8 +25607,10 @@ launcherList.addEventListener("click", async (event) => {
       }
       setBusy("Executando");
       setMessage(`Iniciando a automacao "${item.nome || "sem nome"}"...`, "info");
+      await executionMonitors?.validate();
       const result = await invoke("execute_saved_automation", {
         id: automationId,
+        targetContext: serializeAssistTargetContext(null),
         delay: parseNumber(testDelayInput.value, 3),
         loopStart: Math.max(1, Math.trunc(parseNumber(testLoopStartInput.value, 1))),
       });
@@ -28855,6 +28900,14 @@ async function boot() {
       if (String(event.payload?.automation_id || "") !== String(state.library.activeId || "")) return;
       refreshRoadmap("Demonstração recebida. Revise os novos blocos no mapa.").catch((error) => setMessage(String(error), "error"));
     });
+    await safeListen("companion-execution-request", async (event) => {
+      const request=event.payload||{};
+      if(!request.request_id||!request.id)return;
+      let response;
+      try{await runCompanionAutomation(request);response={ok:true};}
+      catch(error){response={ok:false,error:String(error.message||error)};}
+      await invoke('desktop_assistant_action',{request:{op:'automation_run_result',request_id:request.request_id,...response}}).catch(()=>{});
+    });
     await safeListen("desktop-assistant-error", (event) => {
       if (event.payload?.message) setMessage("Assistente desktop: " + event.payload.message, "error");
     });
@@ -28902,6 +28955,14 @@ async function boot() {
         }
         setMessage(text, "info");
       }
+    });
+    await safeListen("execution-block-state", (event) => {
+      const feedback=event.payload||{};
+      if (!['searching','validation','running','found','not_found'].includes(feedback.phase)||state.assist.mode!=='running') return;
+      if(Number(feedback.order)>0)state.assist.currentOrder=Number(feedback.order);
+      const labels={searching:'Tentando reconhecer',validation:'Validando condição',running:'Executando bloco',found:feedback.recognition?'Bloco encontrado':'Bloco concluído',not_found:'Bloco não encontrado'};
+      state.assist.description=`${labels[feedback.phase]}${feedback.order?' · Bloco '+feedback.order:''}${feedback.engine==='chrome'?' · Chrome':' · Desktop'}`;
+      updateAssistProgressUI();renderAssistExecutionMap();
     });
     await safeListen("test-progress", (event) => {
       const payload = event.payload || {};
