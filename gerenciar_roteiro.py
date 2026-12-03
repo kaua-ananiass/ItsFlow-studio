@@ -3149,6 +3149,18 @@ def comando_prever_automacao(args):
     return resposta
 
 
+def comando_prever_automacao_assistente(args):
+    """Read-only overview; never opens another project or copies its resources."""
+    biblioteca=carregar_biblioteca()
+    _,item=localizar_item_biblioteca(biblioteca,args.id)
+    payload=carregar_payload_da_automacao(args.id)
+    import importlib.util
+    spec=importlib.util.spec_from_file_location('itsflow_companion_preview',Path(__file__).resolve().with_name('chrome_demonstration.py'))
+    if spec is None or spec.loader is None:raise ValueError('Não foi possível carregar a prévia do mapa.')
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    return dict(automation=item,**module.section_context(sys.modules[__name__],payload))
+
+
 def mesclar_caminho_mapa(payload, origem, nome, pagina, pasta_origem=None):
     """Copy a flow as isolated sequences, including nested block references."""
     origem = json.loads(json.dumps(origem))
@@ -5124,6 +5136,8 @@ def build_parser():
     map_requests.add_argument("--request-file")
     preview_automation = subparsers.add_parser("automation-preview")
     preview_automation.add_argument("--id", required=True)
+    companion_preview=subparsers.add_parser("automation-companion-preview")
+    companion_preview.add_argument("--id",required=True)
 
     duplicate_automation = subparsers.add_parser("automation-duplicate")
     duplicate_automation.add_argument("--id", required=True)
@@ -5587,6 +5601,7 @@ COMANDOS = {
     "automation-create": comando_criar_automacao,
     "automation-open": comando_abrir_automacao,
     "automation-preview": comando_prever_automacao,
+    "automation-companion-preview": comando_prever_automacao_assistente,
     "automation-duplicate": comando_duplicar_automacao,
     "automation-rename": comando_renomear_automacao,
     "automation-delete": comando_excluir_automacao,
