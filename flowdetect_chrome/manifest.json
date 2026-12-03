@@ -21,7 +21,8 @@
     "unlimitedStorage",
     "webRequest",
     "scripting",
-    "sidePanel"
+    "sidePanel",
+    "system.display"
   ],
   "host_permissions": [
     "http://*/*",

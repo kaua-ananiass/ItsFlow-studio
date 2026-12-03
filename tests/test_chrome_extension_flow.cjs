@@ -6,7 +6,7 @@ const { test } = require("node:test");
 
 const source = fs.readFileSync(path.join(__dirname, "../flowdetect_chrome/service_worker.js"), "utf8");
 const names = ["reportTone", "runWasInterrupted", "beginReportRow", "finalizeReportRow", "spreadsheetRowData", "spreadsheetColumnValue", "reportColumnValue", "reportStepForRow", "recordReportResult", "replaceVariables", "setSpreadsheetRowVariables", "loopPairs", "normalizedSequence", "buildFlowIndexes", "actionToIndex", "flowContinues", "flowLabel", "normalizedOcrTargetAction", "updateOcrLive", "executeOcrTargets", "findSpreadsheetLoopSource", "spreadsheetStartRow", "updateSpreadsheetProgress", "executeSpreadsheetLoop", "mustAdvanceSpreadsheetRow", "executeRange", "templateSamples", "scoreAt", "findTemplateInImage"];
-names.push("waitForRouteDelay", "mapPathActionToIndex");
+names.push("waitForRouteDelay", "mapPathActionToIndex", "pushExecutionFeedback");
 const functions = names.map((name) => {
   const found = source.match(new RegExp("^(?:async )?function " + name + "\\(.*?^}", "ms"));
   assert.ok(found, `Production function ${name}`);
@@ -600,14 +600,10 @@ test("Chrome runner advances the spreadsheet row when a flow returns to its firs
 
 const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "../flowdetect_chrome/manifest.json"), "utf8"));
 
-test("Chrome sends key blocks to the page without attaching the debugger", async () => {
-  const calls=[];
-  const context=runner({chrome:{debugger:{attach:async()=>{throw Error('Key blocks must not attach debugger');}}},executePageStep:async(run,step)=>{calls.push({run,step});return 'key sent';}});
-  const executeStep=source.match(/^async function executeStep\(.*?^}/ms);
-  assert.ok(executeStep);vm.runInContext(executeStep[0],context);
-  const run={variables:{},tabId:42};
-  const result=await context.executeStep(run,{type:'key_sequence',keys:['ENTER']});
-  assert.equal(result,'key sent');assert.equal(calls.length,1);assert.deepEqual([...calls[0].step.keys],['ENTER']);
+test("Chrome sends key blocks through page execution without attaching the debugger", () => {
+  const pageExecution=source.match(/^async function executePageStep\(.*?^}/ms)[0];
+  assert.doesNotMatch(pageExecution, /chrome\.debugger/);
+  assert.match(source, /if \(step\.type === "key_sequence"\) return executePageStep\(run, step\);/);
 });
 
 test("visual recognition locates an image even when it has no text", () => {

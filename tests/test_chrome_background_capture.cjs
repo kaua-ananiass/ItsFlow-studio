@@ -133,7 +133,7 @@ test("an unavailable capture cannot follow an OCR or visual failure route", asyn
   let failuresFollowed = 0;
   const unavailable = new Error("Target tab unavailable");
   unavailable.flowdetectCaptureUnavailable = true;
-  const context = runner(["executeRange"], {
+  const context = runner(["executeRange", "pushExecutionFeedback"], {
     persistRun: async () => {},
     addLog: async () => {},
     executeStep: async () => { throw unavailable; },
